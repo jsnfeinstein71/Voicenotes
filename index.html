@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Notes — mic → text → .txt</title>
+<style>
+  :root{--bg:#0f1115;--fg:#eaeaea;--mut:#9aa0a6;--acc:#7db3ff;--err:#ff4d4f;}
+  html,body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:820px;margin:0 auto;padding:16px}
+  h1{font-size:18px;margin:0 0 8px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  button{all:unset;background:#1c222b;color:#fff;padding:10px 14px;border-radius:10px;cursor:pointer}
+  button:hover{background:#232b35}
+  button[disabled]{opacity:.5;cursor:not-allowed}
+  .pill{padding:4px 8px;border-radius:999px;background:#1c222b;color:var(--mut);font-size:12px}
+  #status{color:var(--mut)}
+  #transcript{white-space:pre-wrap;background:#0b0e13;border:1px solid #1e2430;border-radius:12px;padding:12px;min-height:40vh}
+  .partial{color:#8aa0b4}
+  .final{display:block;margin:.25em 0;font-weight:600}
+  .err{color:var(--err)}
+  .ok{color:#0ecb81}
+  .hint{color:var(--mut);font-size:13px;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🎤 Voice Notes</h1>
+  <div class="row">
+    <button id="pick">Pick output file</button>
+    <button id="start">Start mic</button>
+    <button id="stop" disabled>Stop</button>
+    <span id="filepill" class="pill">no file</span>
+    <span id="status" class="">idle</span>
+  </div>
+  <div id="transcript" aria-live="polite"></div>
+  <div class="hint">
+    Works best in Chrome/Edge. First tap “Pick output file”, create/select <code>notes.txt</code>, then “Start mic”. App appends each finalized sentence automatically.
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const pickBtn = $("pick"), startBtn = $("start"), stopBtn = $("stop");
+  const pill = $("filepill"), status = $("status"), out = $("transcript");
+
+  let fileHandle = null;
+  let writable = null;
+  let rec = null;
+  let listening = false;
+
+  // --- File selection using File System Access API ---
+  pickBtn.addEventListener("click", async () => {
+    try {
+      if (!window.showSaveFilePicker && !window.showOpenFilePicker) {
+        throw new Error("File System Access API not supported");
+      }
+      // Ask the user to pick or create notes.txt (we prefer showSave so we can create)
+      if (window.showSaveFilePicker) {
+        fileHandle = await showSaveFilePicker({
+          suggestedName: "notes.txt",
+          types: [{ description: "Text", accept: { "text/plain": [".txt"] } }]
+        });
+      } else {
+        const [h] = await showOpenFilePicker({
+          multiple: false,
+          types: [{ description: "Text", accept: { "text/plain": [".txt"] } }]
+        });
+        fileHandle = h;
+      }
+      pill.textContent = "bound: " + (fileHandle.name || "notes.txt");
+      pill.classList.add("ok");
+      status.textContent = "file ready";
+      // Keep a writer open in append mode by re-opening each write (portable across impls)
+      writable = null; // we'll open per-write
+    } catch (e) {
+      status.textContent = "file not set";
+      pill.textContent = "no file";
+      console.warn(e);
+    }
+  });
+
+  async function appendLine(line) {
+    if (!fileHandle) return false;
+    try {
+      // Android Chrome often needs createWritable({keepExistingData:true}) to append
+      const supportsCreate = !!fileHandle.createWritable;
+      if (supportsCreate) {
+        const w = await fileHandle.createWritable({ keepExistingData: true });
+        // Append: we need current size; use FileSystemFileHandle.getFile()
+        const f = await fileHandle.getFile();
+        await w.seek(f.size);
+        await w.write(line + "\n");
+        await w.close();
+      } else if ("getFile" in fileHandle) {
+        // Fallback approach: read + append + write back (less efficient)
+        const f = await fileHandle.getFile();
+        const text = await f.text();
+        const w = await fileHandle.createWritable();
+        await w.write(text + line + "\n");
+        await w.close();
+      } else {
+        // Very old fallback: trigger a download (at least you don’t lose text)
+        downloadFallback(line);
+      }
+      return true;
+    } catch (err) {
+      console.error("append error:", err);
+      status.innerHTML = `<span class="err">write failed</span>`;
+      return false;
+    }
+  }
+
+  function downloadFallback(line) {
+    const blob = new Blob([line + "\n"], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "notes.txt";
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // --- Speech Recognition (Web Speech API) ---
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    status.innerHTML = `<span class="err">speech API not supported in this browser</span>`;
+    startBtn.disabled = true;
+  }
+
+  function startRec() {
+    if (!SR) return;
+    rec = new SR();
+    rec.lang = navigator.language || "en-US";
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    listening = true;
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    status.textContent = "listening…";
+    rec.onresult = (ev) => {
+      let partial = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const text = res[0].transcript.trim();
+        if (res.isFinal) {
+          renderFinal(text);
+          // append to file
+          appendLine(text);
+        } else {
+          partial = text;
+        }
+      }
+      renderPartial(partial);
+    };
+    rec.onerror = (e) => {
+      status.innerHTML = `<span class="err">mic error (${e.error}) — retrying</span>`;
+      // Auto-retry for common recoverables
+      if (listening) {
+        try { rec.stop(); } catch(_) {}
+        setTimeout(startRec, 600);
+      }
+    };
+    rec.onend = () => {
+      if (listening) {
+        // Chrome often ends after a phrase; restart for continuous dictation
+        setTimeout(startRec, 250);
+      } else {
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        status.textContent = "stopped";
+      }
+    };
+    rec.start();
+  }
+
+  function stopRec() {
+    listening = false;
+    try { rec && rec.stop(); } catch(_) {}
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    status.textContent = "stopped";
+    renderPartial(""); // clear gray preview
+  }
+
+  function renderFinal(text) {
+    if (!text) return;
+    const div = document.createElement("div");
+    div.className = "final";
+    div.textContent = text;
+    out.appendChild(div);
+    out.scrollTop = out.scrollHeight;
+  }
+  function renderPartial(text) {
+    // remove any existing partial
+    const last = out.lastElementChild;
+    if (last && last.classList.contains("partial")) last.remove();
+    if (!text) return;
+    const preview = document.createElement("div");
+    preview.className = "partial";
+    preview.textContent = text;
+    out.appendChild(preview);
+    out.scrollTop = out.scrollHeight;
+  }
+
+  // --- Wire up buttons ---
+  startBtn.addEventListener("click", async () => {
+    // ensure file handle chosen once
+    if (!fileHandle) {
+      status.textContent = "pick an output file first";
+      pill.classList.remove("ok");
+      pill.textContent = "no file";
+      return;
+    }
+    // request microphone via user gesture
+    try {
+      await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      status.innerHTML = `<span class="err">mic permission denied</span>`;
+      return;
+    }
+    startRec();
+  });
+
+  stopBtn.addEventListener("click", stopRec);
+
+})();
+</script>
+</body>
+</html>
